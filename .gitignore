@@ -1,0 +1,38 @@
+build
+dist / media
+node_modules
+.DS_Store
+.env
+.env.local
+.env.test
+.next
+.vercel
+old-env
+.husky/_
+.tmp-secretlint/
+next-env.d.ts
+
+# Payload default media upload directory
+public/media/
+
+public/robots.txt
+public/sitemap*.xml
+
+
+# Playwright
+node_modules/
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+
+# TypeScript
+tsconfig.tsbuildinfo
+
+# §3.5 hook-payload spike: ignore raw samples, but commit scrubbed REFERENCE/
+.opencode/_spike/samples/*
+!.opencode/_spike/samples/REFERENCE/
+.opencode/_spike/samples/REFERENCE/_archive/
+
+# OpenCode plugin runtime install (deps live in .opencode/package.json)
+.opencode/node_modules/

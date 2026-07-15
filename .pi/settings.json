@@ -1,0 +1,49 @@
+{
+  "packages": [
+    "npm:@vanillagreen/pi-claude-bridge",
+    "npm:@juicesharp/rpiv-ask-user-question@1.20.0",
+    "npm:@juicesharp/rpiv-todo",
+    "npm:@hsingjui/pi-hooks",
+    "npm:pi-markdown-preview",
+    "npm:@vanillagreen/pi-extension-manager",
+    "git:github.com/TxHawks/pi-sticky-input",
+    "npm:pi-local-agents-only",
+    "npm:@ff-labs/pi-fff",
+    "npm:pi-tool-display",
+    "npm:pi-web-access@0.13.0",
+    "npm:pi-zentui",
+    "npm:pi-diff",
+    "npm:pi-smart-voice-notify@0.6.0",
+    {
+      "source": "npm:pi-permission-system@0.8.0",
+      "extensions": []
+    },
+    "npm:@ogulcancelik/pi-minimal-footer"
+  ],
+  "quietStartup": false,
+  "stickyInput": {
+    "debug": false,
+    "enabled": true,
+    "splitFooterRenderer": true,
+    "alternateScreen": true,
+    "alternateScroll": true,
+    "mouseScroll": true,
+    "mouseWheelScrollRows": 3,
+    "keyboardScroll": true,
+    "keyboardScrollRows": 10,
+    "minimumHistoryRows": 3,
+    "historyViewportLineLimit": 200,
+    "overlayScroll": true
+  },
+  "vstack": {
+    "extensionManager": {
+      "disabledItems": ["package:pi-permission-system"],
+      "config": {
+        "@vanillagreen/pi-extension-manager": {
+          "glyphStyle": "unicode",
+          "enabled": false
+        }
+      }
+    }
+  }
+}

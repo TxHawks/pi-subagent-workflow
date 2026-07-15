@@ -1,0 +1,85 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": [
+    "import",
+    "typescript",
+    "oxc",
+    "unicorn",
+    "eslint",
+    "jsdoc",
+    "node",
+    "promise",
+    "vitest"
+  ],
+  "options": {
+    "typeAware": true,
+    "typeCheck": true
+  },
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn",
+    "perf": "warn"
+  },
+  "rules": {
+    "import/no-cycle": ["error", { "maxDepth": 3 }],
+    "import/no-commonjs": "error",
+    "import/no-amd": "error",
+
+    "oxc/bad-bitwise-operator": "error",
+    "oxc/no-const-enum": "error",
+
+    "node/no-path-concat": "error",
+    "node/handle-callback-err": "error",
+
+    "jsdoc/check-access": "error",
+    "jsdoc/empty-tags": "error",
+
+    "promise/catch-or-return": ["error", { "allowFinally": true }],
+    "promise/spec-only": "error",
+
+    "unicorn/prefer-node-protocol": "error",
+    "unicorn/prefer-module": "error",
+    "unicorn/prefer-number-properties": "error",
+    "unicorn/prefer-modern-math-apis": "error",
+    "unicorn/no-abusive-eslint-disable": "error",
+    "unicorn/no-process-exit": "error",
+    "unicorn/no-useless-error-capture-stack-trace": "error",
+
+    "eslint/no-var": "error",
+    "eslint/no-console": ["warn", { "allow": ["warn", "error"] }],
+    "eslint/no-param-reassign": ["error", { "props": true }],
+    "eslint/no-use-before-define": ["error", { "functions": false }],
+    "eslint/no-void": "error",
+    "eslint/no-sequences": "error",
+    "eslint/no-alert": "error",
+    "eslint/no-empty": ["warn", { "allowEmptyCatch": true }],
+    "eslint/no-empty-function": "error",
+    "eslint/default-case": "error",
+    "eslint/no-implicit-globals": "error",
+    "eslint/no-proto": "error",
+    "eslint/no-regex-spaces": "error",
+
+    "typescript/array-type": ["error", { "default": "generic" }],
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-asserted-nullish-coalescing": "error",
+    "typescript/no-import-type-side-effects": "error",
+    "typescript/no-invalid-void-type": "error",
+    "typescript/no-namespace": "error",
+    "typescript/no-require-imports": "error",
+    "typescript/ban-ts-comment": [
+      "error",
+      {
+        "ts-expect-error": "allow-with-description",
+        "ts-ignore": true,
+        "ts-nocheck": true,
+        "ts-check": true,
+        "minimumDescriptionLength": 3
+      }
+    ]
+  },
+  "env": {
+    "builtin": true,
+    "node": true
+  },
+  "ignorePatterns": ["node_modules", ".pi", "dist", "build", ".agents"]
+}

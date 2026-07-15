@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "useTabs": false,
+  "tabWidth": 2,
+  "printWidth": 80,
+  "singleQuote": true,
+  "trailingComma": "all",
+  "semi": true,
+  "embeddedLanguageFormatting": "auto",
+  "sortImports": {
+    "groups": [
+      ["value-builtin", "value-external"],
+      "value-internal",
+      ["value-parent", "value-sibling", "value-index"],
+      "type-import",
+      "type-internal",
+      ["type-parent", "type-sibling", "type-index"],
+      "unknown",
+      "side_effect"
+    ]
+  },
+  "ignorePatterns": ["node_modules", ".pi", "dist", "build", ".agents"]
+}

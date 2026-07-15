@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    /* Base */
+    "target": "es2023",
+    "lib": ["es2023"],
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "resolveJsonModule": true,
+    "moduleDetection": "force",
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+
+    /* Strictness */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+
+    /* tsc is a type-checker only — pi/tsx executes the .ts sources directly */
+    "module": "preserve",
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["**/*.ts"],
+  "exclude": ["node_modules"]
+}
