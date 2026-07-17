@@ -5,7 +5,7 @@ Session-scoped subagents for Pi: a parent Pi session spawns isolated child Pi pr
 ## Language
 
 **Subagent**:
-An isolated child Pi process owned by exactly one parent session, addressed by its task name.
+An isolated child Pi process owned by exactly one parent session, addressed by its task name. Starts with a fresh context seeded only by the spawn prompt — never by parent conversation history.
 _Avoid_: worker, child agent (in user-facing text)
 
 **Parent session**:
