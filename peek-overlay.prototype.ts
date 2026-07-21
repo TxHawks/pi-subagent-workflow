@@ -507,7 +507,7 @@ class NeedsInputToast implements Component {
         ) +
         border('│'),
       border('│') +
-        fit(` Oldest: ${pending[0]!.name} · Alt+O open · Alt+X snooze`) +
+        fit(` Oldest: ${pending[0]!.name} · Alt+S show · Alt+X snooze`) +
         border('│'),
       border(`╰${'─'.repeat(innerWidth)}╯`),
     ];
@@ -578,7 +578,7 @@ export default function (pi: ExtensionAPI) {
       .catch(() => undefined);
 
     toastUnsubscribe = ctx.ui.onTerminalInput((data) => {
-      if (matchesKey(data, 'alt+o')) {
+      if (matchesKey(data, 'alt+s')) {
         closeToast();
         state = reducePrototype(state, { type: 'open_oldest' });
         refreshWidget(ctx);
