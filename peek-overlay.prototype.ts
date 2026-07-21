@@ -12,6 +12,7 @@
 import {
   Input,
   matchesKey,
+  Text,
   truncateToWidth,
   TUI,
   visibleWidth,
@@ -166,7 +167,7 @@ class InteractivePeekPrototype implements Component, Focusable {
   }
 
   render(width: number): Array<string> {
-    return this.renderOverlay(Math.max(1, width));
+    return this.renderSurface(Math.max(1, width));
   }
 
   dispose(): void {
@@ -203,7 +204,7 @@ class InteractivePeekPrototype implements Component, Focusable {
         this.state.interaction === 'compose_attach');
   }
 
-  private renderOverlay(width: number): Array<string> {
+  private renderSurface(width: number): Array<string> {
     const agent = selectedAgent(this.state);
     const request = selectedRequest(this.state);
     const ordered = needsInputAgents(this.state);
@@ -211,12 +212,15 @@ class InteractivePeekPrototype implements Component, Focusable {
       (sum, candidate) => sum + candidate.requests.length,
       0,
     );
-    const modeLabel =
-      this.state.surface === 'attach'
-        ? attached(' ATTACHED · parent pipe ')
-        : accent(' PEEK · answer surface ');
+    const attachMode = this.state.surface === 'attach';
+    const modeLabel = attachMode
+      ? attached(' FULL TUI · parent-owned child pipe ')
+      : accent(' PEEK · answer overlay ');
+    const surfaceTitle = attachMode
+      ? 'ATTACHED CHILD SESSION PROTOTYPE'
+      : 'INTERACTIVE PEEK PROTOTYPE';
     const lines: Array<string> = [
-      this.rule(width, ` INTERACTIVE PEEK PROTOTYPE ${modeLabel}`),
+      this.rule(width, ` ${surfaceTitle} ${modeLabel}`),
     ];
 
     const queue = ordered
@@ -233,7 +237,11 @@ class InteractivePeekPrototype implements Component, Focusable {
     );
     lines.push(
       this.fit(
-        ` ${dim(`toast: backgrounded while this overlay owns focus · ${pendingCount} pending requests`)}`,
+        ` ${dim(
+          attachMode
+            ? `parent TUI replaced while attached · ${pendingCount} pending requests`
+            : `toast backgrounded while peek owns focus · ${pendingCount} pending requests`,
+        )}`,
         width,
       ),
     );
@@ -268,6 +276,13 @@ class InteractivePeekPrototype implements Component, Focusable {
 
     lines.push(...this.renderComposer(width, request));
     lines.push(this.renderWire(width));
+    if (attachMode && !this.state.showDebug) {
+      const targetHeight = Math.max(
+        lines.length + 3,
+        this.tui.terminal.rows - 1,
+      );
+      while (lines.length + 3 < targetHeight) lines.push(' ');
+    }
     lines.push(
       this.fit(
         ` ${bold('STATE')} surface=${this.state.surface} focus=${this.state.interaction} selected=${agent.name}/${request?.id ?? 'none'} pending=${pendingCount} deliveries=${this.state.deliveries.length}`,
@@ -275,7 +290,7 @@ class InteractivePeekPrototype implements Component, Focusable {
       ),
     );
     lines.push(this.fit(` ${dim(`LAST: ${this.state.lastAction}`)}`, width));
-    lines.push(this.fit(` ${this.overlayHelp()}`, width));
+    lines.push(this.fit(` ${this.surfaceHelp()}`, width));
     if (this.state.showDebug) lines.push(...this.debugLines(width));
     return lines;
   }
@@ -402,10 +417,12 @@ class InteractivePeekPrototype implements Component, Focusable {
     );
   }
 
-  private overlayHelp(): string {
+  private surfaceHelp(): string {
+    const exitLabel =
+      this.state.surface === 'attach' ? 'return to parent' : 'background';
     if (this.state.interaction !== 'browse')
-      return `${bold('Esc')} back without cancellation   ${bold('Ctrl+C')} background`;
-    return `${bold('j/k')} scroll   ${bold('q/Esc/Ctrl+C')} background   ${bold('n')} incoming request   ${bold('v')} state`;
+      return `${bold('Esc')} back without cancellation   ${bold('Ctrl+C')} ${exitLabel}`;
+    return `${bold('j/k')} scroll   ${bold('q/Esc/Ctrl+C')} ${exitLabel}   ${bold('n')} incoming request   ${bold('v')} state`;
   }
 
   private debugLines(width: number): Array<string> {
@@ -526,7 +543,7 @@ export default function (pi: ExtensionAPI) {
   let toastGeneration = 0;
 
   const refreshWidget = (ctx: ExtensionContext) => {
-    const lines = prototypeWidgetLines(state);
+    const lines = state.surface === 'attach' ? [] : prototypeWidgetLines(state);
     ctx.ui.setWidget(WIDGET_KEY, lines.length ? lines : undefined, {
       placement: 'aboveEditor',
     });
@@ -621,43 +638,64 @@ export default function (pi: ExtensionAPI) {
     try {
       while (true) {
         const attachMode = state.surface === 'attach';
-        // Overlay replacement is sequential: attach closes one surface before opening the next.
-        // eslint-disable-next-line no-await-in-loop
-        const result = await ctx.ui.custom<OverlayResult>(
-          (tui, _theme, _keybindings, done) =>
-            new InteractivePeekPrototype(
-              tui,
-              state,
-              (nextState) => {
-                state = nextState;
-                refreshWidget(ctx);
-              },
-              done,
-            ),
-          {
-            overlay: true,
-            overlayOptions: attachMode
-              ? {
-                  anchor: 'center',
-                  width: '90%',
-                  minWidth: 80,
-                  maxHeight: '90%',
-                  margin: 1,
-                }
-              : {
+        ctx.ui.setFooter(
+          attachMode
+            ? (_tui, theme) =>
+                new Text(
+                  theme.fg(
+                    'accent',
+                    `ATTACHED · ${selectedAgent(state).name} · Esc: browse · a: peek · Ctrl+C: parent`,
+                  ),
+                  0,
+                  0,
+                )
+            : undefined,
+        );
+
+        const surfacePromise = attachMode
+          ? ctx.ui.custom<OverlayResult>(
+              (tui, _theme, _keybindings, done) =>
+                new InteractivePeekPrototype(
+                  tui,
+                  state,
+                  (nextState) => {
+                    state = nextState;
+                    refreshWidget(ctx);
+                  },
+                  done,
+                ),
+            )
+          : ctx.ui.custom<OverlayResult>(
+              (tui, _theme, _keybindings, done) =>
+                new InteractivePeekPrototype(
+                  tui,
+                  state,
+                  (nextState) => {
+                    state = nextState;
+                    refreshWidget(ctx);
+                  },
+                  done,
+                ),
+              {
+                overlay: true,
+                overlayOptions: {
                   anchor: 'right-center',
                   width: '52%',
                   minWidth: 62,
                   maxHeight: '90%',
                   margin: { top: 1, right: 2, bottom: 1 },
                 },
-          },
-        );
+              },
+            );
+        // Surface replacement is sequential: attach closes peek before taking over the TUI.
+        // eslint-disable-next-line no-await-in-loop
+        const result = await surfacePromise;
         state = result.state;
         refreshWidget(ctx);
         if (result.action === 'background') break;
       }
     } finally {
+      ctx.ui.setFooter(undefined);
       overlayOpen = false;
       refreshWidget(ctx);
       showToast(ctx);
