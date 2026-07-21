@@ -1,17 +1,17 @@
 /**
  * PROTOTYPE — interactive peek overlay TUI.
  *
- * This is a throwaway, in-memory reaction surface for one question: can a
- * browse-first keyboard model make direct answers, multiple pending requests,
- * foreground/background behavior, and upgrade-to-attach feel unambiguous?
+ * This is a throwaway Pi extension for one question: can a browse-first
+ * keyboard model make direct answers, multiple pending requests,
+ * foreground/background behavior, and upgrade-to-attach feel unambiguous in
+ * the real parent TUI?
  *
- * Run: pnpm prototype:peek
+ * Run: pnpm prototype:peek (the overlay opens automatically inside Pi)
  */
 
 import {
   Input,
   matchesKey,
-  ProcessTerminal,
   truncateToWidth,
   TUI,
   visibleWidth,
@@ -29,7 +29,14 @@ import {
   selectedRequest,
   type PrototypeAction,
   type PrototypeAgent,
+  type PrototypeState,
 } from './peek-overlay.prototype-state.ts';
+
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  Theme,
+} from '@earendil-works/pi-coding-agent';
 
 const RESET = '\x1b[0m';
 const BOLD = '\x1b[1m';
@@ -48,15 +55,21 @@ const success = (text: string) => `${GREEN}${text}${RESET}`;
 const error = (text: string) => `${RED}${text}${RESET}`;
 const attached = (text: string) => `${MAGENTA}${text}${RESET}`;
 
+type OverlayResult = {
+  action: 'background' | 'peek' | 'attach';
+  state: PrototypeState;
+};
+
 class InteractivePeekPrototype implements Component, Focusable {
-  private state = createPrototypeState();
   private readonly input = new Input();
   private timer: ReturnType<typeof setInterval> | undefined;
   private hasFocus = false;
 
   constructor(
     private readonly tui: TUI,
-    private readonly onQuit: () => void,
+    private state: PrototypeState,
+    private readonly onStateChange: (state: PrototypeState) => void,
+    private readonly onDone: (result: OverlayResult) => void,
   ) {
     this.input.onSubmit = (value) => this.submitComposer(value);
     this.input.onEscape = () => {
@@ -77,7 +90,7 @@ class InteractivePeekPrototype implements Component, Focusable {
 
   handleInput(data: string): void {
     if (matchesKey(data, 'ctrl+c')) {
-      this.onQuit();
+      this.background();
       return;
     }
 
@@ -87,11 +100,6 @@ class InteractivePeekPrototype implements Component, Focusable {
     ) {
       this.input.handleInput(data);
       this.tui.requestRender();
-      return;
-    }
-
-    if (this.state.surface === 'parent') {
-      this.handleParentInput(data);
       return;
     }
 
@@ -117,8 +125,7 @@ class InteractivePeekPrototype implements Component, Focusable {
       return;
     }
 
-    if (matchesKey(data, 'escape') || data === 'q')
-      this.dispatch({ type: 'background' });
+    if (matchesKey(data, 'escape') || data === 'q') this.background();
     else if (matchesKey(data, 'left'))
       this.dispatch({ type: 'next_agent', direction: -1 });
     else if (matchesKey(data, 'right'))
@@ -141,6 +148,10 @@ class InteractivePeekPrototype implements Component, Focusable {
     } else if (data === 'a') {
       this.dispatch({ type: 'toggle_attach' });
       this.input.setValue('');
+      this.onDone({
+        action: this.state.surface === 'attach' ? 'attach' : 'peek',
+        state: this.state,
+      });
     } else if (data === 'i' && this.state.surface === 'attach') {
       this.dispatch({ type: 'begin_attach_message' });
       this.input.setValue('');
@@ -155,30 +166,12 @@ class InteractivePeekPrototype implements Component, Focusable {
   }
 
   render(width: number): Array<string> {
-    const safeWidth = Math.max(1, width);
-    return this.state.surface === 'parent'
-      ? this.renderParent(safeWidth)
-      : this.renderOverlay(safeWidth);
+    return this.renderOverlay(Math.max(1, width));
   }
 
   dispose(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-  }
-
-  private handleParentInput(data: string): void {
-    if (data === 'q') this.onQuit();
-    else if (
-      data === 'o' ||
-      matchesKey(data, 'alt+o') ||
-      matchesKey(data, 'return')
-    )
-      this.dispatch({ type: 'open_oldest' });
-    else if (data === 'd' || matchesKey(data, 'alt+x'))
-      this.dispatch({ type: 'dismiss_alert' });
-    else if (data === 'n')
-      this.dispatch({ type: 'inject_request', now: Date.now() });
-    else if (data === 'v') this.dispatch({ type: 'toggle_debug' });
   }
 
   private submitComposer(value: string): void {
@@ -193,8 +186,14 @@ class InteractivePeekPrototype implements Component, Focusable {
 
   private dispatch(action: PrototypeAction): void {
     this.state = reducePrototype(this.state, action);
+    this.onStateChange(this.state);
     this.syncInputFocus();
     this.tui.requestRender();
+  }
+
+  private background(): void {
+    this.dispatch({ type: 'background' });
+    this.onDone({ action: 'background', state: this.state });
   }
 
   private syncInputFocus(): void {
@@ -202,93 +201,6 @@ class InteractivePeekPrototype implements Component, Focusable {
       this.hasFocus &&
       (this.state.interaction === 'compose_answer' ||
         this.state.interaction === 'compose_attach');
-  }
-
-  private renderParent(width: number): Array<string> {
-    const lines: Array<string> = [];
-    lines.push(this.rule(width, ' PARENT SESSION — overlay backgrounded '));
-    lines.push(
-      this.fit(
-        ` ${bold('Assistant:')} I am still working in the parent conversation. No child question or answer was relayed through me.`,
-        width,
-      ),
-    );
-    lines.push(
-      this.fit(
-        ` ${dim('The persistent widget below is driven from canonical subagent state.')}`,
-        width,
-      ),
-    );
-    lines.push('');
-    lines.push(this.fit(` ${bold('Subagents')}`, width));
-
-    const pending = needsInputAgents(this.state);
-    for (const agent of pending)
-      lines.push(this.fit(this.widgetRow(agent), width));
-    for (const agent of this.state.agents.filter(
-      (candidate) =>
-        candidate.status === 'running' && !candidate.requests.length,
-    )) {
-      lines.push(
-        this.fit(`  ${success('●')} ${agent.name} ${dim('running')}`, width),
-      );
-    }
-    for (const agent of this.state.agents.filter(
-      (candidate) => candidate.status === 'interrupted',
-    )) {
-      lines.push(
-        this.fit(`  ${error('■')} ${agent.name} ${dim('interrupted')}`, width),
-      );
-    }
-
-    lines.push('');
-    if (!pending.length) {
-      lines.push(this.boxTop(width, ' all input resolved ', 'success'));
-      lines.push(
-        this.boxLine(
-          width,
-          success('No actionable needs-input alert remains.'),
-        ),
-      );
-      lines.push(this.boxBottom(width));
-    } else if (this.state.alertSnoozed) {
-      lines.push(
-        this.fit(
-          ` ${dim('Actionable alert snoozed; widget remains visible. A newly observed request will wake it.')}`,
-          width,
-        ),
-      );
-    } else {
-      const requestCount = pending.reduce(
-        (sum, agent) => sum + agent.requests.length,
-        0,
-      );
-      lines.push(this.boxTop(width, ' needs your input ', 'warning'));
-      lines.push(
-        this.boxLine(
-          width,
-          `${warning('⚠')} ${pending.length} subagents · ${requestCount} requests · oldest: ${pending[0]!.name}`,
-        ),
-      );
-      lines.push(
-        this.boxLine(
-          width,
-          `${bold('Alt+O')} Open oldest     ${bold('Alt+X')} Snooze`,
-        ),
-      );
-      lines.push(this.boxBottom(width));
-    }
-
-    lines.push('');
-    lines.push(
-      this.fit(
-        ` ${bold('o/Alt+O')} open oldest   ${bold('d/Alt+X')} snooze   ${bold('n')} incoming request   ${bold('v')} state   ${bold('q')} quit`,
-        width,
-      ),
-    );
-    lines.push(this.fit(` ${dim(`LAST: ${this.state.lastAction}`)}`, width));
-    if (this.state.showDebug) lines.push(...this.debugLines(width));
-    return lines;
   }
 
   private renderOverlay(width: number): Array<string> {
@@ -481,26 +393,19 @@ class InteractivePeekPrototype implements Component, Focusable {
     const delivery = this.state.deliveries.at(-1);
     if (!delivery)
       return this.fit(
-        ` ${bold('CHILD PIPE')}: ${dim('no answer sent yet')}`,
+        ` ${bold('SIMULATED CHILD PIPE')}: ${dim('no answer sent yet')}`,
         width,
       );
     return this.fit(
-      ` ${bold('CHILD PIPE')} #${delivery.sequence} ${delivery.agentName} ← ${JSON.stringify(delivery.wire)} · ${dim(delivery.note)}`,
+      ` ${bold('SIMULATED CHILD PIPE')} #${delivery.sequence} ${delivery.agentName} ← ${JSON.stringify(delivery.wire)} · ${dim(delivery.note)}`,
       width,
     );
   }
 
   private overlayHelp(): string {
     if (this.state.interaction !== 'browse')
-      return `${bold('Esc')} back without cancellation   ${bold('Ctrl+C')} quit prototype`;
-    return `${bold('j/k')} scroll   ${bold('q/Esc')} background   ${bold('n')} incoming request   ${bold('v')} state   ${bold('Ctrl+C')} quit`;
-  }
-
-  private widgetRow(agent: PrototypeAgent): string {
-    const oldest = agent.requests.toSorted(
-      (left, right) => left.requestedAt - right.requestedAt,
-    )[0]!;
-    return `  ${warning('⚠')} ${agent.name} ${warning('needs input')} · ${this.formatAge(oldest.requestedAt)} · ${agent.requests.length} request${agent.requests.length === 1 ? '' : 's'} · ${oldest.title}`;
+      return `${bold('Esc')} back without cancellation   ${bold('Ctrl+C')} background`;
+    return `${bold('j/k')} scroll   ${bold('q/Esc/Ctrl+C')} background   ${bold('n')} incoming request   ${bold('v')} state`;
   }
 
   private debugLines(width: number): Array<string> {
@@ -540,57 +445,250 @@ class InteractivePeekPrototype implements Component, Focusable {
     );
   }
 
-  private boxTop(
-    width: number,
-    title: string,
-    color: 'warning' | 'success',
-  ): string {
-    const styledTitle = color === 'warning' ? warning(title) : success(title);
-    const remaining = Math.max(0, width - visibleWidth(title) - 2);
-    return this.fit(`╭${styledTitle}${'─'.repeat(remaining)}╮`, width);
-  }
-
-  private boxLine(width: number, content: string): string {
-    const inner = Math.max(1, width - 2);
-    return this.fit(`│${this.pad(content, inner)}│`, width);
-  }
-
-  private boxBottom(width: number): string {
-    return this.fit(`╰${'─'.repeat(Math.max(0, width - 2))}╯`, width);
-  }
-
   private fit(text: string, width: number): string {
     return truncateToWidth(text, width, '', true);
   }
+}
 
-  private pad(text: string, width: number): string {
-    const fitted = truncateToWidth(text, width, '', true);
-    return fitted + ' '.repeat(Math.max(0, width - visibleWidth(fitted)));
+const WIDGET_KEY = 'interactive-peek-prototype';
+
+function formatAge(requestedAt: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - requestedAt) / 1_000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h`;
+}
+
+function prototypeWidgetLines(state: PrototypeState): Array<string> {
+  const pending = needsInputAgents(state);
+  const lines = pending.map((agent) => {
+    const oldest = agent.requests.toSorted(
+      (left, right) => left.requestedAt - right.requestedAt,
+    )[0]!;
+    return `⚠ ${agent.name} needs input · ${formatAge(oldest.requestedAt)} · ${agent.requests.length} request${agent.requests.length === 1 ? '' : 's'} · ${oldest.title}`;
+  });
+  for (const agent of state.agents) {
+    if (agent.status === 'running' && !agent.requests.length)
+      lines.push(`● ${agent.name} running`);
+    if (agent.status === 'interrupted')
+      lines.push(`■ ${agent.name} interrupted`);
+  }
+  return lines.map((line, index) =>
+    index === 0 ? `PROTOTYPE · ${line}` : `            ${line}`,
+  );
+}
+
+class NeedsInputToast implements Component {
+  constructor(
+    private readonly getState: () => PrototypeState,
+    private readonly theme: Theme,
+  ) {}
+
+  render(width: number): Array<string> {
+    const pending = needsInputAgents(this.getState());
+    if (!pending.length) return [];
+    const requestCount = pending.reduce(
+      (sum, agent) => sum + agent.requests.length,
+      0,
+    );
+    const innerWidth = Math.max(1, width - 2);
+    const fit = (text: string) => {
+      const clipped = truncateToWidth(text, innerWidth, '', true);
+      return (
+        clipped + ' '.repeat(Math.max(0, innerWidth - visibleWidth(clipped)))
+      );
+    };
+    const border = (text: string) => this.theme.fg('warning', text);
+    return [
+      border(`╭${'─'.repeat(innerWidth)}╮`),
+      border('│') +
+        fit(
+          ` ${this.theme.fg('warning', this.theme.bold('Needs your input'))} · ${pending.length} subagents / ${requestCount} requests`,
+        ) +
+        border('│'),
+      border('│') +
+        fit(` Oldest: ${pending[0]!.name} · Alt+O open · Alt+X snooze`) +
+        border('│'),
+      border(`╰${'─'.repeat(innerWidth)}╯`),
+    ];
+  }
+
+  invalidate(): void {
+    // Styling is read from the live theme on every render.
   }
 }
 
-function main(): void {
-  const terminal = new ProcessTerminal();
-  const tui = new TUI(terminal);
-  if (process.argv.includes('--snapshot')) {
-    const snapshot = new InteractivePeekPrototype(tui, () => undefined);
-    process.stdout.write(`${snapshot.render(120).join('\n')}\n`);
-    snapshot.dispose();
-    return;
-  }
+export default function (pi: ExtensionAPI) {
+  let state = createPrototypeState();
+  let overlayOpen = false;
+  let toastDone: (() => void) | undefined;
+  let toastUnsubscribe: (() => void) | undefined;
+  let toastGeneration = 0;
 
-  let app: InteractivePeekPrototype;
-  let stopped = false;
-  const quit = () => {
-    if (stopped) return;
-    stopped = true;
-    app.dispose();
-    tui.stop();
+  const refreshWidget = (ctx: ExtensionContext) => {
+    const lines = prototypeWidgetLines(state);
+    ctx.ui.setWidget(WIDGET_KEY, lines.length ? lines : undefined, {
+      placement: 'aboveEditor',
+    });
   };
-  app = new InteractivePeekPrototype(tui, quit);
-  tui.addChild(app);
-  tui.setFocus(app);
-  tui.start();
-}
 
-main();
+  const closeToast = () => {
+    toastGeneration++;
+    toastUnsubscribe?.();
+    toastUnsubscribe = undefined;
+    const done = toastDone;
+    toastDone = undefined;
+    done?.();
+  };
+
+  const showToast = (ctx: ExtensionContext) => {
+    closeToast();
+    if (
+      ctx.mode !== 'tui' ||
+      overlayOpen ||
+      state.alertSnoozed ||
+      !needsInputAgents(state).length
+    )
+      return;
+
+    const generation = ++toastGeneration;
+    const toastPromise = ctx.ui.custom<null>(
+      (_tui, theme, _keybindings, done) => {
+        toastDone = () => done(null);
+        return new NeedsInputToast(() => state, theme);
+      },
+      {
+        overlay: true,
+        overlayOptions: {
+          nonCapturing: true,
+          anchor: 'top-right',
+          width: 54,
+          maxHeight: 4,
+          margin: { top: 1, right: 2 },
+        },
+      },
+    );
+    toastPromise
+      .finally(() => {
+        if (toastGeneration !== generation) return;
+        toastDone = undefined;
+        toastUnsubscribe?.();
+        toastUnsubscribe = undefined;
+      })
+      .catch(() => undefined);
+
+    toastUnsubscribe = ctx.ui.onTerminalInput((data) => {
+      if (matchesKey(data, 'alt+o')) {
+        closeToast();
+        state = reducePrototype(state, { type: 'open_oldest' });
+        refreshWidget(ctx);
+        queueMicrotask(() => {
+          runOverlay(ctx).catch((cause: unknown) =>
+            ctx.ui.notify(
+              cause instanceof Error ? cause.message : String(cause),
+              'error',
+            ),
+          );
+        });
+        return { consume: true };
+      }
+      if (matchesKey(data, 'alt+x')) {
+        state = reducePrototype(state, { type: 'dismiss_alert' });
+        refreshWidget(ctx);
+        closeToast();
+        return { consume: true };
+      }
+      return undefined;
+    });
+  };
+
+  async function runOverlay(ctx: ExtensionContext): Promise<void> {
+    if (ctx.mode !== 'tui') {
+      ctx.ui.notify('The peek prototype requires Pi TUI mode.', 'warning');
+      return;
+    }
+    if (overlayOpen) {
+      ctx.ui.notify('The peek prototype is already open.', 'info');
+      return;
+    }
+
+    overlayOpen = true;
+    closeToast();
+    if (state.surface === 'parent')
+      state = reducePrototype(state, { type: 'open_oldest' });
+    refreshWidget(ctx);
+
+    try {
+      while (true) {
+        const attachMode = state.surface === 'attach';
+        // Overlay replacement is sequential: attach closes one surface before opening the next.
+        // eslint-disable-next-line no-await-in-loop
+        const result = await ctx.ui.custom<OverlayResult>(
+          (tui, _theme, _keybindings, done) =>
+            new InteractivePeekPrototype(
+              tui,
+              state,
+              (nextState) => {
+                state = nextState;
+                refreshWidget(ctx);
+              },
+              done,
+            ),
+          {
+            overlay: true,
+            overlayOptions: attachMode
+              ? {
+                  anchor: 'center',
+                  width: '90%',
+                  minWidth: 80,
+                  maxHeight: '90%',
+                  margin: 1,
+                }
+              : {
+                  anchor: 'right-center',
+                  width: '52%',
+                  minWidth: 62,
+                  maxHeight: '90%',
+                  margin: { top: 1, right: 2, bottom: 1 },
+                },
+          },
+        );
+        state = result.state;
+        refreshWidget(ctx);
+        if (result.action === 'background') break;
+      }
+    } finally {
+      overlayOpen = false;
+      refreshWidget(ctx);
+      showToast(ctx);
+    }
+  }
+
+  pi.registerCommand('peek-prototype', {
+    description:
+      'Open the in-Pi interactive peek prototype; pass reset to restore fixtures',
+    handler: async (args, ctx) => {
+      if (args.trim() === 'reset') state = createPrototypeState();
+      await runOverlay(ctx);
+    },
+  });
+
+  pi.on('session_start', (_event, ctx) => {
+    state = createPrototypeState();
+    refreshWidget(ctx);
+    if (ctx.mode === 'tui')
+      queueMicrotask(() => {
+        runOverlay(ctx).catch((cause: unknown) =>
+          ctx.ui.notify(
+            cause instanceof Error ? cause.message : String(cause),
+            'error',
+          ),
+        );
+      });
+  });
+
+  pi.on('session_shutdown', (_event, ctx) => {
+    closeToast();
+    ctx.ui.setWidget(WIDGET_KEY, undefined);
+  });
+}

@@ -27,7 +27,7 @@
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "typecheck": "tsc --noEmit",
-    "prototype:peek": "tsx peek-overlay.prototype.ts",
+    "prototype:peek": "pi --no-session --no-extensions --extension ./peek-overlay.prototype.ts",
     "test": "echo \"Error: no test specified\" && exit 1",
     "prepare": "husky"
   },
