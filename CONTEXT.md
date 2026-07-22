@@ -15,12 +15,16 @@ The Pi session that spawned a subagent and is the only session allowed to contro
 The TUI panel that renders a subagent's session live inside the parent. Historically read-only; becoming the surface where the human answers a subagent.
 _Avoid_: viewer, inspector
 
+**Completion declaration**:
+The subagent’s explicit signal that its assigned task is finished. A settled turn without a completion declaration remains open for direct human follow-up rather than completing implicitly.
+_Avoid_: inferred completion, final-looking answer
+
 **Input request**:
-An explicit request from a subagent for human input. It is either blocking, holding the current turn open, or conversational, awaiting a direct human follow-up between turns.
+A handoff from a subagent to the human while the task remains open. It is either blocking, holding the current turn open, or conversational, following a settled turn without a completion declaration. Conversational questions are presented inline by the subagent; their prose is not interpreted by the extension.
 _Avoid_: inferred question, prompt (ambiguous)
 
 **Needs-input**:
-The non-final runtime status of a subagent with one or more unresolved input requests and no progress available without the human. Parent waits stay blocked while it holds; the status is visible to the user and the parent agent.
+The non-final runtime status of a subagent with an unresolved input request and no progress available without the human. Parent waits stay blocked while it holds; the status is visible to the user and the parent agent.
 _Avoid_: paused, stuck, waiting (unqualified)
 
 **Answer surface**:
