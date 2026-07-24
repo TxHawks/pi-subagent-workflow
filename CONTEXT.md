@@ -23,6 +23,10 @@ _Avoid_: inferred completion, final-looking answer
 A handoff from a subagent to the human while the task remains open. It is either blocking, holding the current turn open, or conversational, following a settled turn without a completion declaration. Conversational questions are presented inline by the subagent; their prose is not interpreted by the extension.
 _Avoid_: inferred question, prompt (ambiguous)
 
+**Request alias**:
+A parent-local representation of a nested subagent's input request. Each parent knows only the alias presented by its directly owned subagent and routes an answer or cancellation back through that ownership boundary; aliases are not global request identities.
+_Avoid_: global request ID, descendant request ID
+
 **Needs-input**:
 The non-final runtime status of a subagent with an unresolved input request and no progress available without the human. Parent waits stay blocked while it holds; the status is visible to the user and the parent agent.
 _Avoid_: paused, stuck, waiting (unqualified)
