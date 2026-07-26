@@ -1,8 +1,6 @@
-/// <reference types="bun" />
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, test, vi } from 'vitest';
 
-// eslint-disable-next-line typescript/no-floating-promises -- Bun registers module mocks synchronously despite Promise-like typing.
-mock.module('@earendil-works/pi-coding-agent', () => ({
+vi.mock('@earendil-works/pi-coding-agent', () => ({
   CONFIG_DIR_NAME: '.pi',
   getAgentDir: () => '/tmp/pi-codex-subagents-tests',
 }));
@@ -17,6 +15,8 @@ const {
 } = await import('./core.js');
 
 describe('RPC framing', () => {
+  // Valid JSON may contain U+2028, so treating it as a record boundary would corrupt assistant output.
+  // Chunking bytes through the decoder asserts the child-process wire contract, not its buffering strategy.
   test('splits only on LF and preserves Unicode line separators', () => {
     const decoder = new RpcJsonlDecoder();
     const payload = JSON.stringify({ text: 'before\u2028after' });
@@ -29,6 +29,8 @@ describe('RPC framing', () => {
 });
 
 describe('session-scoped identities', () => {
+  // Session isolation and collision-free task names prevent agents from leaking or overwriting state.
+  // Distinct persistence addresses capture that user-visible lookup contract without fixing their encoding.
   test('separates parent sessions and formerly colliding task names', () => {
     expect(parentScopeKey('parent-a')).not.toBe(parentScopeKey('parent-b'));
     expect(taskStorageKey('review/api')).not.toBe(
@@ -38,6 +40,8 @@ describe('session-scoped identities', () => {
 });
 
 describe('agent templates', () => {
+  // Routing and extension fields determine how a user-authored template configures its spawned Pi child.
+  // Parsing definition text checks the accepted file-format boundary, not frontmatter parsing mechanics.
   test('parses optional routing and extension fields', () => {
     const definition = parseAgentDefinitionText(
       `---
@@ -64,17 +68,20 @@ Review the requested files.`,
 });
 
 describe('completion mailbox', () => {
+  // A wait with no completion must remain pending; returning early would falsely report lifecycle progress.
+  // Driving public waitAgent with AbortSignal checks caller-visible wait semantics, not timer internals.
   test('waits until explicitly cancelled when no completion exists', async () => {
     const manager = new AgentManager();
     const controller = new AbortController();
     setTimeout(() => controller.abort(new Error('cancelled')), 10);
-    // eslint-disable-next-line typescript/await-thenable -- Bun's rejection matcher is awaitable at runtime.
     await expect(
       manager.waitAgent('empty-parent', undefined, controller.signal),
     ).rejects.toThrow('cancelled');
     await manager.shutdown();
   });
 
+  // Concurrent completions must remain available for their intended parent and name waiters.
+  // Observing the selected event and retained siblings verifies the mailbox contract, not its search algorithm.
   test('consumes one matching completion without dropping siblings', () => {
     const events = [
       {

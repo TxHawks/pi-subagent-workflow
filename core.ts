@@ -1,6 +1,9 @@
 import { CONFIG_DIR_NAME, getAgentDir } from '@earendil-works/pi-coding-agent';
 /* eslint-disable eslint/no-param-reassign, eslint/no-use-before-define, typescript/no-explicit-any -- Pi RPC events and mutable runtime records are intentionally dynamic. */
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  spawn as spawnChild,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
@@ -139,10 +142,65 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ChildRpcLaunch {
+  command: string;
+  args: Array<string>;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  detached: boolean;
+}
+
+interface ChildRpcAdapter {
+  spawn(launch: ChildRpcLaunch): ChildProcessWithoutNullStreams;
+}
+
+interface AgentEventSink {
+  start(): void;
+  broadcast(event: any): void;
+  stop(): void;
+}
+
+interface RuntimeClock {
+  now(): number;
+  setTimeout(
+    callback: () => void,
+    milliseconds: number,
+  ): ReturnType<typeof setTimeout>;
+  clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+  delay(milliseconds: number, signal?: AbortSignal): Promise<void>;
+}
+
+interface AgentManagerOptions {
+  childRpcAdapter?: ChildRpcAdapter;
+  clock?: RuntimeClock;
+  runsDir?: string;
+  config?: SubagentConfig;
+  eventSinkFactory?: (agentId: string) => AgentEventSink;
+}
+
+const PROCESS_CHILD_RPC_ADAPTER: ChildRpcAdapter = {
+  spawn: (launch) =>
+    spawnChild(launch.command, launch.args, {
+      cwd: launch.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: launch.env,
+      detached: launch.detached,
+    }),
+};
+
+const REAL_CLOCK: RuntimeClock = {
+  now: () => Date.now(),
+  setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  clearTimeout: (timer) => clearTimeout(timer),
+  delay: async (milliseconds, signal) => {
+    await delay(milliseconds, undefined, { signal });
+  },
+};
+
 interface LiveAgent {
   info: AgentInfo;
   proc: ChildProcessWithoutNullStreams;
-  broadcaster: EventBroadcaster;
+  broadcaster: AgentEventSink;
   logger: SessionLogger;
   pending: Map<string, PendingRequest>;
   reqId: number;
@@ -256,9 +314,9 @@ export function getRunsDir(): string {
   );
 }
 
-function ensureBaseDirs(): void {
+function ensureBaseDirs(runsDir = getRunsDir()): void {
   fs.mkdirSync(AGENTS_DIR, { recursive: true });
-  fs.mkdirSync(getRunsDir(), { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
   fs.mkdirSync(SOCKET_DIR, { recursive: true });
 }
 
@@ -273,8 +331,8 @@ export function taskStorageKey(taskName: string): string {
   return createHash('sha256').update(taskName).digest('hex').slice(0, 24);
 }
 
-function scopeDir(parentSessionId: string): string {
-  return path.join(getRunsDir(), parentScopeKey(parentSessionId));
+function scopeDir(parentSessionId: string, runsDir = getRunsDir()): string {
+  return path.join(runsDir, parentScopeKey(parentSessionId));
 }
 
 function normalizeTaskName(name: string): string {
@@ -287,9 +345,9 @@ function normalizeTaskName(name: string): string {
   return normalized;
 }
 
-function saveInfo(info: AgentInfo): void {
+function saveInfo(info: AgentInfo, now = Date.now()): void {
   fs.mkdirSync(path.dirname(info.infoFile), { recursive: true });
-  info.updatedAt = Date.now();
+  info.updatedAt = now;
   const temporary = `${info.infoFile}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify(info, null, 2));
   fs.renameSync(temporary, info.infoFile);
@@ -303,8 +361,11 @@ function readInfoFile(file: string): AgentInfo | undefined {
   }
 }
 
-function readScopeInfos(parentSessionId: string): Array<AgentInfo> {
-  const directory = scopeDir(parentSessionId);
+function readScopeInfos(
+  parentSessionId: string,
+  runsDir = getRunsDir(),
+): Array<AgentInfo> {
+  const directory = scopeDir(parentSessionId, runsDir);
   if (!fs.existsSync(directory)) return [];
   return fs
     .readdirSync(directory)
@@ -320,8 +381,8 @@ function readScopeInfos(parentSessionId: string): Array<AgentInfo> {
     );
 }
 
-function readAllInfos(): Array<AgentInfo> {
-  const root = getRunsDir();
+function readAllInfos(runsDir = getRunsDir()): Array<AgentInfo> {
+  const root = runsDir;
   if (!fs.existsSync(root)) return [];
   const infos: Array<AgentInfo> = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
@@ -869,9 +930,35 @@ export class AgentManager {
   private waiters: Array<Waiter> = [];
   private readonly defaultWaitAllTargets = new Map<string, Set<string>>();
   private readonly shutdownController = new AbortController();
+  private readonly childRpcAdapter: ChildRpcAdapter;
+  private readonly clock: RuntimeClock;
+  private readonly runsDir: string;
+  private readonly config: SubagentConfig | undefined;
+  private readonly eventSinkFactory: (agentId: string) => AgentEventSink;
 
-  constructor() {
-    ensureBaseDirs();
+  // Keep dependency injection out of the production-facing constructor signature.
+  constructor();
+  constructor(options: AgentManagerOptions = {}) {
+    this.childRpcAdapter = options.childRpcAdapter ?? PROCESS_CHILD_RPC_ADAPTER;
+    this.clock = options.clock ?? REAL_CLOCK;
+    this.runsDir = options.runsDir ?? getRunsDir();
+    this.config = options.config;
+    this.eventSinkFactory =
+      options.eventSinkFactory ?? ((agentId) => new EventBroadcaster(agentId));
+    if (options.runsDir === undefined) ensureBaseDirs(this.runsDir);
+    else fs.mkdirSync(this.runsDir, { recursive: true });
+  }
+
+  private persistInfo(info: AgentInfo): void {
+    saveInfo(info, this.clock.now());
+  }
+
+  private scopeInfos(parentSessionId: string): Array<AgentInfo> {
+    return readScopeInfos(parentSessionId, this.runsDir);
+  }
+
+  private allInfos(): Array<AgentInfo> {
+    return readAllInfos(this.runsDir);
   }
 
   async spawnAgent(
@@ -889,7 +976,7 @@ export class AgentManager {
       definition?.provider && definition.model
         ? definition.model
         : params.inheritedModelId;
-    const config = loadSubagentConfig();
+    const config = this.config ?? loadSubagentConfig();
     const configuredSkills = definition?.skills ?? config.defaults?.skills;
     const skills = normalizeList([
       ...(configuredSkills ?? []),
@@ -907,7 +994,7 @@ export class AgentManager {
     const thinking =
       definition?.thinking ?? params.inheritedThinking ?? DEFAULT_THINKING;
     const cwd = path.resolve(params.cwd);
-    const directory = scopeDir(params.parentSessionId);
+    const directory = scopeDir(params.parentSessionId, this.runsDir);
     fs.mkdirSync(directory, { recursive: true });
 
     const lockFile = path.join(
@@ -926,7 +1013,7 @@ export class AgentManager {
         throw error;
       }
       if (
-        readScopeInfos(params.parentSessionId).some(
+        this.scopeInfos(params.parentSessionId).some(
           (info) => info.taskName === taskName,
         )
       ) {
@@ -955,15 +1042,15 @@ export class AgentManager {
         sessionFile: path.join(directory, `${id}.jsonl`),
         infoFile: path.join(directory, `${id}.info.json`),
         logFile: path.join(directory, `${id}.log`),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        startedAt: Date.now(),
-        lastActivity: Date.now(),
+        createdAt: this.clock.now(),
+        updatedAt: this.clock.now(),
+        startedAt: this.clock.now(),
+        lastActivity: this.clock.now(),
         messageCount: 0,
         status: 'starting',
         lastTaskMessage: params.message,
       };
-      saveInfo(info);
+      this.persistInfo(info);
       const targets =
         this.defaultWaitAllTargets.get(params.parentSessionId) ??
         new Set<string>();
@@ -990,7 +1077,7 @@ export class AgentManager {
     displayMessage?: string,
   ): Promise<LiveAgent> {
     const logger = new SessionLogger(info.logFile);
-    const broadcaster = new EventBroadcaster(info.id);
+    const broadcaster = this.eventSinkFactory(info.id);
     broadcaster.start();
     const launch = getPiCommand();
     const args = [
@@ -1021,9 +1108,10 @@ export class AgentManager {
       args,
       cwd: info.cwd,
     });
-    const proc = spawn(launch.command, args, {
+    const proc = this.childRpcAdapter.spawn({
+      command: launch.command,
+      args,
       cwd: info.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env },
       detached: process.platform !== 'win32',
     });
@@ -1046,7 +1134,7 @@ export class AgentManager {
       if (live.processFinished) return;
       live.processFinished = true;
       for (const [requestId, pending] of live.pending) {
-        clearTimeout(pending.timer);
+        this.clock.clearTimeout(pending.timer);
         pending.reject(
           error ?? new Error('Child Pi process exited before responding.'),
         );
@@ -1126,7 +1214,7 @@ export class AgentManager {
     const commandType =
       typeof command.type === 'string' ? command.type : 'unknown';
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = this.clock.setTimeout(() => {
         live.pending.delete(id);
         reject(
           new Error(
@@ -1141,7 +1229,7 @@ export class AgentManager {
           if (!error) return;
           const pending = live.pending.get(id);
           if (!pending) return;
-          clearTimeout(pending.timer);
+          this.clock.clearTimeout(pending.timer);
           live.pending.delete(id);
           pending.reject(error);
         },
@@ -1166,7 +1254,7 @@ export class AgentManager {
     this.defaultWaitAllTargets.set(live.info.parentSessionId, targets);
     live.info.status = 'running';
     live.info.lastTaskMessage = displayMessage ?? message;
-    live.info.lastActivity = Date.now();
+    live.info.lastActivity = this.clock.now();
     live.info.messageCount += 1;
     live.finalizedRun = false;
     live.candidateResponse = '';
@@ -1174,12 +1262,12 @@ export class AgentManager {
     delete live.info.finalResponse;
     delete live.info.error;
     delete live.info.completedAt;
-    saveInfo(live.info);
+    this.persistInfo(live.info);
     try {
       await this.sendCommand(live, { type: 'prompt', message });
     } catch (error) {
       live.info.status = previousStatus;
-      saveInfo(live.info);
+      this.persistInfo(live.info);
       throw error;
     }
   }
@@ -1199,7 +1287,7 @@ export class AgentManager {
     if (event.type === 'response') {
       const pending = event.id ? live.pending.get(event.id) : undefined;
       if (!pending) return;
-      clearTimeout(pending.timer);
+      this.clock.clearTimeout(pending.timer);
       live.pending.delete(event.id);
       if (event.success) pending.resolve(event.data);
       else pending.reject(new Error(event.error || 'RPC command failed'));
@@ -1207,10 +1295,10 @@ export class AgentManager {
     }
     if (event.type === 'agent_start') {
       live.info.status = 'running';
-      live.info.lastActivity = Date.now();
+      live.info.lastActivity = this.clock.now();
       live.candidateResponse = '';
       live.candidateError = undefined;
-      saveInfo(live.info);
+      this.persistInfo(live.info);
       return;
     }
     if (
@@ -1220,8 +1308,8 @@ export class AgentManager {
       event.type === 'tool_execution_end'
     ) {
       live.info.status = 'running';
-      live.info.lastActivity = Date.now();
-      saveInfo(live.info);
+      live.info.lastActivity = this.clock.now();
+      this.persistInfo(live.info);
       return;
     }
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
@@ -1275,16 +1363,16 @@ export class AgentManager {
     live.info.status = 'completed';
     live.info.finalResponse = live.candidateResponse;
     delete live.info.error;
-    live.info.completedAt = Date.now();
-    live.info.lastActivity = Date.now();
-    saveInfo(live.info);
+    live.info.completedAt = this.clock.now();
+    live.info.lastActivity = this.clock.now();
+    this.persistInfo(live.info);
     this.pushMailbox({
       id: randomUUID(),
       parentSessionId: live.info.parentSessionId,
       agentName: live.info.canonicalName,
       status: 'completed',
       finalResponse: live.info.finalResponse,
-      createdAt: Date.now(),
+      createdAt: this.clock.now(),
     });
   }
 
@@ -1294,16 +1382,16 @@ export class AgentManager {
     live.info.status = 'failed';
     live.info.error = error;
     delete live.info.finalResponse;
-    live.info.completedAt = Date.now();
-    live.info.lastActivity = Date.now();
-    saveInfo(live.info);
+    live.info.completedAt = this.clock.now();
+    live.info.lastActivity = this.clock.now();
+    this.persistInfo(live.info);
     this.pushMailbox({
       id: randomUUID(),
       parentSessionId: live.info.parentSessionId,
       agentName: live.info.canonicalName,
       status: 'failed',
       error,
-      createdAt: Date.now(),
+      createdAt: this.clock.now(),
     });
   }
 
@@ -1345,7 +1433,9 @@ export class AgentManager {
     includeAll = false,
   ): Array<AgentListEntry> {
     const prefix = pathPrefix?.trim().replace(/^\/+/, '');
-    const infos = includeAll ? readAllInfos() : readScopeInfos(parentSessionId);
+    const infos = includeAll
+      ? this.allInfos()
+      : this.scopeInfos(parentSessionId);
     return infos
       .filter((info) => !prefix || info.taskName.startsWith(prefix))
       .map((info) => ({
@@ -1357,7 +1447,11 @@ export class AgentManager {
   }
 
   getAgentInfo(target: string, parentSessionId: string): AgentInfo {
-    const info = getAgent(target, parentSessionId);
+    const taskName = normalizeTaskName(target);
+    const info =
+      this.scopeInfos(parentSessionId).find(
+        (candidate) => candidate.taskName === taskName,
+      ) ?? null;
     if (!info)
       throw new Error(`Agent not found in this parent session: ${target}`);
     return info;
@@ -1413,7 +1507,7 @@ export class AgentManager {
       };
     }
     if (normalizedTargets) {
-      const targetInfos = readScopeInfos(parentSessionId).filter((info) =>
+      const targetInfos = this.scopeInfos(parentSessionId).filter((info) =>
         normalizedTargets.has(info.canonicalName),
       );
       if (!targetInfos.length)
@@ -1434,7 +1528,7 @@ export class AgentManager {
             status: finalInfo.status,
             finalResponse: finalInfo.finalResponse,
             error: finalInfo.error,
-            createdAt: Date.now(),
+            createdAt: this.clock.now(),
           },
         };
       }
@@ -1484,7 +1578,7 @@ export class AgentManager {
       this.defaultWaitAllTargets.get(parentSessionId) ?? new Set<string>();
     const targetSet = explicitTargets ?? new Set(defaultTargets);
     if (explicitTargets) {
-      const infos = readScopeInfos(parentSessionId);
+      const infos = this.scopeInfos(parentSessionId);
       const missing = [...explicitTargets].filter(
         (target) => !infos.some((info) => target === info.canonicalName),
       );
@@ -1494,7 +1588,7 @@ export class AgentManager {
         );
     }
     const matchingInfos = () =>
-      readScopeInfos(parentSessionId).filter((info) =>
+      this.scopeInfos(parentSessionId).filter((info) =>
         targetSet.has(info.canonicalName),
       );
     const pendingNames = () =>
@@ -1524,7 +1618,7 @@ export class AgentManager {
     while (true) {
       throwIfAborted(waitSignal);
       if (!pendingNames().length) return finalize();
-      await delay(250, undefined, { signal: waitSignal });
+      await this.clock.delay(250, waitSignal);
     }
   }
 
@@ -1540,15 +1634,15 @@ export class AgentManager {
     if (!live) {
       if (info.status === 'starting' || info.status === 'running') {
         info.status = 'interrupted';
-        saveInfo(info);
+        this.persistInfo(info);
       }
       live = await this.startLiveAgent(info);
     }
     if (wasLive && (info.status === 'starting' || info.status === 'running')) {
       await this.sendCommand(live, { type: 'steer', message });
       info.lastTaskMessage = message;
-      info.lastActivity = Date.now();
-      saveInfo(info);
+      info.lastActivity = this.clock.now();
+      this.persistInfo(info);
       return { delivery: 'steer' };
     }
     await this.prompt(live, message, message);
@@ -1566,8 +1660,8 @@ export class AgentManager {
     const live = this.live.get(info.id);
     if (live) await this.sendCommand(live, { type: 'abort' });
     info.status = 'interrupted';
-    info.lastActivity = Date.now();
-    saveInfo(info);
+    info.lastActivity = this.clock.now();
+    this.persistInfo(info);
     if (live) live.finalizedRun = true;
     this.finishWaitTarget(parentSessionId, info.canonicalName);
     this.pushMailbox({
@@ -1575,7 +1669,7 @@ export class AgentManager {
       parentSessionId,
       agentName: info.canonicalName,
       status: 'interrupted',
-      createdAt: Date.now(),
+      createdAt: this.clock.now(),
     });
     return { previous_status: previous };
   }
@@ -1589,16 +1683,16 @@ export class AgentManager {
     if (previous === 'closed') return { previous_status: previous };
     const live = this.live.get(info.id);
     info.status = 'closed';
-    info.closedAt = Date.now();
-    info.lastActivity = Date.now();
-    saveInfo(info);
+    info.closedAt = this.clock.now();
+    info.lastActivity = this.clock.now();
+    this.persistInfo(info);
     this.finishWaitTarget(parentSessionId, info.canonicalName);
     this.pushMailbox({
       id: randomUUID(),
       parentSessionId,
       agentName: info.canonicalName,
       status: 'closed',
-      createdAt: Date.now(),
+      createdAt: this.clock.now(),
     });
     if (live) await this.terminateProcess(live);
     return { previous_status: previous };
@@ -1619,7 +1713,7 @@ export class AgentManager {
   private async forceKillWindowsTree(live: LiveAgent): Promise<void> {
     if (process.platform !== 'win32' || !live.proc.pid) return;
     await new Promise<void>((resolve) => {
-      const killer = spawn(
+      const killer = spawnChild(
         'taskkill',
         ['/pid', String(live.proc.pid), '/T', '/F'],
         { stdio: 'ignore' },
@@ -1641,15 +1735,15 @@ export class AgentManager {
     const exited = new Promise<void>((resolve) =>
       live.proc.once('exit', () => resolve()),
     );
-    await Promise.race([exited, delay(500)]);
+    await Promise.race([exited, this.clock.delay(500)]);
     if (!live.processFinished) {
       this.signalProcessTree(live, 'SIGTERM');
-      await Promise.race([exited, delay(1000)]);
+      await Promise.race([exited, this.clock.delay(1000)]);
     }
     if (!live.processFinished) {
       if (process.platform === 'win32') await this.forceKillWindowsTree(live);
       else this.signalProcessTree(live, 'SIGKILL');
-      await Promise.race([exited, delay(1000)]);
+      await Promise.race([exited, this.clock.delay(1000)]);
     }
     if (!live.processFinished)
       throw new Error(
@@ -1663,8 +1757,8 @@ export class AgentManager {
     for (const live of this.live.values()) {
       if (live.info.status === 'starting' || live.info.status === 'running') {
         live.info.status = 'interrupted';
-        live.info.lastActivity = Date.now();
-        saveInfo(live.info);
+        live.info.lastActivity = this.clock.now();
+        this.persistInfo(live.info);
       }
       terminations.push(this.terminateProcess(live));
     }
