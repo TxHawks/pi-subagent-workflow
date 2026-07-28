@@ -1,12 +1,18 @@
+import {
+  spawn as spawnChild,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 /* eslint-disable typescript/no-unsafe-type-assertion -- The harness intentionally presents scripted event emitters as a Node child process and fake timers as native timer handles. */
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { AgentManager, type SpawnAgentParams } from '../core.js';
-
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  AgentManager,
+  type SpawnAgentParams,
+  type SubagentConfig,
+} from '../core.js';
 
 export interface RecordedRpcCommand {
   id: string;
@@ -22,13 +28,27 @@ export interface RecordedChildLaunch {
   detached: boolean;
 }
 
+interface ScriptedRpcFailure {
+  type: string;
+  error: string;
+}
+
 class ScriptedRpcProcess extends EventEmitter {
   readonly stdout = new EventEmitter();
   readonly stderr = new EventEmitter();
   readonly commands: Array<RecordedRpcCommand> = [];
   readonly rawWrites: Array<string> = [];
   readonly pid = undefined;
+  stdinEnded = false;
   private finished = false;
+
+  constructor(
+    private readonly takeFailure: (
+      command: RecordedRpcCommand,
+    ) => ScriptedRpcFailure | undefined,
+  ) {
+    super();
+  }
 
   readonly stdin = Object.assign(new EventEmitter(), {
     write: (
@@ -41,19 +61,30 @@ class ScriptedRpcProcess extends EventEmitter {
       for (const record of records) {
         const command = JSON.parse(record) as RecordedRpcCommand;
         this.commands.push(command);
+        const failure = this.takeFailure(command);
         queueMicrotask(() => {
-          this.emitEvent({
-            type: 'response',
-            id: command.id,
-            success: true,
-            data: {},
-          });
+          this.emitEvent(
+            failure
+              ? {
+                  type: 'response',
+                  id: command.id,
+                  success: false,
+                  error: failure.error,
+                }
+              : {
+                  type: 'response',
+                  id: command.id,
+                  success: true,
+                  data: {},
+                },
+          );
         });
       }
       callback?.();
       return true;
     },
     end: (): EventEmitter => {
+      this.stdinEnded = true;
       queueMicrotask(() => this.finish(0, null));
       return this.stdin;
     },
@@ -82,15 +113,49 @@ class ScriptedRpcProcess extends EventEmitter {
   }
 }
 
+export class RealChildRpcAdapter {
+  readonly launches: Array<RecordedChildLaunch> = [];
+  readonly children: Array<ChildProcessWithoutNullStreams> = [];
+
+  spawn(launch: RecordedChildLaunch): ChildProcessWithoutNullStreams {
+    const child = spawnChild(launch.command, launch.args, {
+      cwd: launch.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: launch.env,
+      detached: launch.detached,
+    });
+    this.launches.push({ ...launch, args: [...launch.args] });
+    this.children.push(child);
+    return child;
+  }
+
+  child(index = 0): ChildProcessWithoutNullStreams {
+    const child = this.children[index];
+    if (!child) throw new Error(`No real child at index ${index}.`);
+    return child;
+  }
+}
+
 export class ScriptedChildRpcAdapter {
   readonly launches: Array<RecordedChildLaunch> = [];
   readonly children: Array<ScriptedRpcProcess> = [];
+  private readonly failures: Array<ScriptedRpcFailure> = [];
 
   spawn(launch: RecordedChildLaunch): ChildProcessWithoutNullStreams {
-    const child = new ScriptedRpcProcess();
+    const child = new ScriptedRpcProcess((command) => {
+      const failureIndex = this.failures.findIndex(
+        (failure) => failure.type === command.type,
+      );
+      if (failureIndex === -1) return undefined;
+      return this.failures.splice(failureIndex, 1)[0];
+    });
     this.launches.push({ ...launch, args: [...launch.args] });
     this.children.push(child);
     return child as unknown as ChildProcessWithoutNullStreams;
+  }
+
+  rejectNextCommand(type: string, error: string): void {
+    this.failures.push({ type, error });
   }
 
   child(index = 0): ScriptedRpcProcess {
@@ -175,18 +240,50 @@ const NOOP_EVENT_SINK = {
   stop: () => undefined,
 };
 
+export class RealRuntimeHarness {
+  readonly runsDir: string;
+  readonly adapter = new RealChildRpcAdapter();
+  readonly manager: AgentManager;
+
+  constructor(config: SubagentConfig = {}) {
+    this.runsDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'pi-subagent-real-runtime-test-'),
+    );
+    this.manager = Reflect.construct(AgentManager, [
+      {
+        childRpcAdapter: this.adapter,
+        runsDir: this.runsDir,
+        config,
+        eventSinkFactory: () => NOOP_EVENT_SINK,
+      },
+    ]) as AgentManager;
+  }
+
+  async dispose(): Promise<void> {
+    await this.manager.shutdown();
+    fs.rmSync(this.runsDir, { recursive: true, force: true });
+  }
+}
+
 export class RuntimeHarness {
   readonly runsDir: string;
   readonly adapter = new ScriptedChildRpcAdapter();
   readonly clock: FakeRuntimeClock;
   readonly manager: AgentManager;
 
-  constructor(startTime?: number) {
+  constructor(
+    startTime?: number,
+    private readonly config: SubagentConfig = {},
+  ) {
     this.runsDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'pi-subagent-runtime-test-'),
     );
     this.clock = new FakeRuntimeClock(startTime);
     this.manager = this.createManager();
+  }
+
+  rejectNextRpcCommand(type: string, error: string): void {
+    this.adapter.rejectNextCommand(type, error);
   }
 
   createManager(): AgentManager {
@@ -197,7 +294,7 @@ export class RuntimeHarness {
         childRpcAdapter: this.adapter,
         clock: this.clock,
         runsDir: this.runsDir,
-        config: {},
+        config: this.config,
         eventSinkFactory: () => NOOP_EVENT_SINK,
       },
     ]) as AgentManager;

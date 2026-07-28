@@ -1,11 +1,14 @@
 import { describe, expect, test, vi } from 'vitest';
 
+/* eslint-disable typescript/no-unsafe-type-assertion -- The extension contract test intentionally captures Pi's generic registered tool through a minimal fake API. */
+
 vi.mock('@earendil-works/pi-coding-agent', () => ({
   CONFIG_DIR_NAME: '.pi',
   getAgentDir: () => '/tmp/pi-codex-subagents-tests',
 }));
 
 const {
+  default: registerSubagentLifecycle,
   AgentManager,
   RpcJsonlDecoder,
   consumeFirstMatchingMailboxEvent,
@@ -13,6 +16,40 @@ const {
   parseAgentDefinitionText,
   taskStorageKey,
 } = await import('./core.js');
+
+describe('child lifecycle extension', () => {
+  // The child-facing extension contract is one empty-input completion control with locked lifecycle guidance.
+  // Invoking the extension factory through its public API catches accidental extra tools or non-terminating results.
+  test('registers only the terminating subagent_done control', async () => {
+    const registered: Array<Record<string, unknown>> = [];
+    registerSubagentLifecycle({
+      registerTool: (tool: unknown) => {
+        registered.push(tool as Record<string, unknown>);
+      },
+    } as never);
+
+    expect(registered).toHaveLength(1);
+    const tool = registered[0]!;
+    expect(tool).toMatchObject({
+      name: 'subagent_done',
+      parameters: { type: 'object', properties: {} },
+      promptGuidelines: [
+        expect.stringContaining('question inline'),
+        expect.stringContaining('final response'),
+        expect.stringContaining('final and sole tool call'),
+      ],
+    });
+    expect(String(tool.description)).toContain('without calling subagent_done');
+    const execute = tool.execute as () => Promise<{
+      terminate?: boolean;
+      details?: unknown;
+    }>;
+    await expect(execute()).resolves.toMatchObject({
+      terminate: true,
+      details: {},
+    });
+  });
+});
 
 describe('RPC framing', () => {
   // Valid JSON may contain U+2028, so treating it as a record boundary would corrupt assistant output.

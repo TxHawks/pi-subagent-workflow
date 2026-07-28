@@ -11,6 +11,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { Type } from 'typebox';
+
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 export const PACKAGE_BASENAME = 'pi-codex-subagents';
 export const SUBAGENT_DIR = path.join(getAgentDir(), PACKAGE_BASENAME);
@@ -26,6 +30,37 @@ const SOCKET_DIR = path.join(
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 export const DEFAULT_THINKING = 'high';
 export const DEFAULT_TOOLS = 'read,bash,grep,find,ls';
+
+const SUBAGENT_DONE_TOOL_NAME = 'subagent_done';
+const SUBAGENT_LIFECYCLE_EXTENSION_PATH = fileURLToPath(import.meta.url);
+const CONVERSATION_REQUEST_TITLE = 'Awaiting human response';
+const CONVERSATION_ANSWER_ACTIVITY = 'Human answered in peek.';
+
+export default function registerSubagentLifecycle(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: SUBAGENT_DONE_TOOL_NAME,
+    label: 'Complete Subagent',
+    description:
+      'Declare that the assigned subagent task is actually complete. Ask human questions inline and end the turn without calling subagent_done. After providing the final response, call subagent_done as the final and sole tool call in its batch.',
+    promptSnippet:
+      'Explicitly declare completion only after providing the final response',
+    promptGuidelines: [
+      'Ask any human question inline and end the turn without calling subagent_done.',
+      'When the assigned task is actually complete, provide the final response and call subagent_done in that same assistant response.',
+      'Call subagent_done as the final and sole tool call in its batch.',
+    ],
+    parameters: Type.Object({}),
+    async execute() {
+      return {
+        content: [
+          { type: 'text' as const, text: 'Subagent completion declared.' },
+        ],
+        details: {},
+        terminate: true,
+      };
+    },
+  });
+}
 
 const THINKING_LEVELS = [
   'off',
@@ -47,6 +82,7 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export type AgentRuntimeStatus =
   | 'starting'
   | 'running'
+  | 'needs_input'
   | 'completed'
   | 'failed'
   | 'interrupted'
@@ -71,6 +107,14 @@ export interface AgentDefinition {
   skills?: Array<string>;
   extensions?: Array<string>;
   prompt?: string;
+}
+
+export interface AgentInputRequest {
+  id: string;
+  kind: 'conversation';
+  title: string;
+  content: string;
+  requestedAt: number;
 }
 
 export interface AgentInfo {
@@ -101,6 +145,7 @@ export interface AgentInfo {
   lastActivity?: number;
   messageCount: number;
   status: AgentRuntimeStatus;
+  inputRequests?: Array<AgentInputRequest>;
   lastTaskMessage?: string;
   finalResponse?: string;
   error?: string;
@@ -207,7 +252,9 @@ interface LiveAgent {
   stderr: string;
   closed: boolean;
   processFinished: boolean;
+  termination?: Promise<void>;
   finalizedRun: boolean;
+  completionDeclared: boolean;
   candidateResponse: string;
   candidateError?: string;
 }
@@ -220,6 +267,22 @@ interface MailboxEvent {
   finalResponse?: string;
   error?: string;
   createdAt: number;
+}
+
+interface RemovedMailboxEvent {
+  index: number;
+  event: MailboxEvent;
+}
+
+interface PromptSnapshot {
+  info: AgentInfo;
+  finalizedRun: boolean;
+  completionDeclared: boolean;
+  candidateResponse: string;
+  candidateError?: string;
+  removedMailboxEvents: Array<RemovedMailboxEvent>;
+  hadDefaultWaitTargets: boolean;
+  wasDefaultWaitTarget: boolean;
 }
 
 interface Waiter {
@@ -492,6 +555,18 @@ function normalizeTools(tools: string | undefined): string {
     .map((tool) => tool.trim())
     .filter(Boolean)
     .join(',');
+}
+
+function lifecycleToolAllowlist(tools: string): string {
+  return Array.from(
+    new Set([
+      ...tools
+        .split(',')
+        .map((tool) => tool.trim())
+        .filter(Boolean),
+      SUBAGENT_DONE_TOOL_NAME,
+    ]),
+  ).join(',');
 }
 
 function normalizeList(values?: Array<string>): Array<string> | undefined {
@@ -926,6 +1001,7 @@ export function consumeFirstMatchingMailboxEvent(
 
 export class AgentManager {
   private readonly live = new Map<string, LiveAgent>();
+  private readonly retirements = new Map<string, Promise<void>>();
   private readonly mailbox: Array<MailboxEvent> = [];
   private waiters: Array<Waiter> = [];
   private readonly defaultWaitAllTargets = new Map<string, Set<string>>();
@@ -949,8 +1025,8 @@ export class AgentManager {
     else fs.mkdirSync(this.runsDir, { recursive: true });
   }
 
-  private persistInfo(info: AgentInfo): void {
-    saveInfo(info, this.clock.now());
+  private persistInfo(info: AgentInfo, updatedAt = this.clock.now()): void {
+    saveInfo(info, updatedAt);
   }
 
   private scopeInfos(parentSessionId: string): Array<AgentInfo> {
@@ -1048,6 +1124,7 @@ export class AgentManager {
         lastActivity: this.clock.now(),
         messageCount: 0,
         status: 'starting',
+        inputRequests: [],
         lastTaskMessage: params.message,
       };
       this.persistInfo(info);
@@ -1076,6 +1153,8 @@ export class AgentManager {
     initialMessage?: string,
     displayMessage?: string,
   ): Promise<LiveAgent> {
+    const retirement = this.retirements.get(info.id);
+    if (retirement) await retirement;
     const logger = new SessionLogger(info.logFile);
     const broadcaster = this.eventSinkFactory(info.id);
     broadcaster.start();
@@ -1096,9 +1175,10 @@ export class AgentManager {
     ];
     if (info.thinking) args.push('--thinking', info.thinking);
     if (info.tools !== undefined) {
-      if (info.tools) args.push('--tools', info.tools);
+      if (info.tools) args.push('--tools', lifecycleToolAllowlist(info.tools));
       else args.push('--no-builtin-tools');
     }
+    args.push('--extension', SUBAGENT_LIFECYCLE_EXTENSION_PATH);
     for (const extensionPath of info.extensionPaths ?? [])
       args.push('--extension', extensionPath);
     for (const skillPath of info.skillPaths ?? [])
@@ -1125,8 +1205,10 @@ export class AgentManager {
       stderr: '',
       closed: false,
       processFinished: false,
-      finalizedRun: false,
-      candidateResponse: '',
+      finalizedRun: FINAL_STATUSES.has(info.status),
+      completionDeclared: info.status === 'completed',
+      candidateResponse: info.finalResponse ?? '',
+      candidateError: info.error,
     };
     this.live.set(info.id, live);
     const decoder = new RpcJsonlDecoder();
@@ -1150,7 +1232,7 @@ export class AgentManager {
           error?.message ?? 'Child Pi process exited unexpectedly.',
         );
       }
-      this.live.delete(info.id);
+      if (this.live.get(info.id) === live) this.live.delete(info.id);
       broadcaster.stop();
       logger.close();
     };
@@ -1196,7 +1278,7 @@ export class AgentManager {
           live,
           error instanceof Error ? error.message : String(error),
         );
-      await this.terminateProcess(live);
+      await this.retireLiveAgent(live);
       throw error;
     }
   }
@@ -1241,22 +1323,42 @@ export class AgentManager {
     live: LiveAgent,
     message: string,
     displayMessage?: string,
+    resolvedConversationRequestId?: string,
   ): Promise<void> {
-    const previousStatus = live.info.status;
-    this.removeMailboxEvents(
+    const infoSnapshot = structuredClone(live.info);
+    const existingTargets = this.defaultWaitAllTargets.get(
       live.info.parentSessionId,
-      live.info.canonicalName,
     );
-    const targets =
-      this.defaultWaitAllTargets.get(live.info.parentSessionId) ??
-      new Set<string>();
+    const snapshot: PromptSnapshot = {
+      info: infoSnapshot,
+      finalizedRun: live.finalizedRun,
+      completionDeclared: live.completionDeclared,
+      candidateResponse: live.candidateResponse,
+      candidateError: live.candidateError,
+      removedMailboxEvents: this.removeMailboxEvents(
+        live.info.parentSessionId,
+        live.info.canonicalName,
+      ),
+      hadDefaultWaitTargets: existingTargets !== undefined,
+      wasDefaultWaitTarget:
+        existingTargets?.has(live.info.canonicalName) ?? false,
+    };
+    if (resolvedConversationRequestId) {
+      live.info.inputRequests = (live.info.inputRequests ?? []).filter(
+        (request) => request.id !== resolvedConversationRequestId,
+      );
+    }
+    const targets = existingTargets ?? new Set<string>();
     targets.add(live.info.canonicalName);
     this.defaultWaitAllTargets.set(live.info.parentSessionId, targets);
-    live.info.status = 'running';
+    live.info.status = live.info.inputRequests?.length
+      ? 'needs_input'
+      : 'running';
     live.info.lastTaskMessage = displayMessage ?? message;
     live.info.lastActivity = this.clock.now();
     live.info.messageCount += 1;
     live.finalizedRun = false;
+    live.completionDeclared = false;
     live.candidateResponse = '';
     live.candidateError = undefined;
     delete live.info.finalResponse;
@@ -1266,8 +1368,20 @@ export class AgentManager {
     try {
       await this.sendCommand(live, { type: 'prompt', message });
     } catch (error) {
-      live.info.status = previousStatus;
-      this.persistInfo(live.info);
+      live.info = snapshot.info;
+      live.finalizedRun = snapshot.finalizedRun;
+      live.completionDeclared = snapshot.completionDeclared;
+      live.candidateResponse = snapshot.candidateResponse;
+      live.candidateError = snapshot.candidateError;
+      this.restoreMailboxEvents(snapshot.removedMailboxEvents);
+      const currentTargets = this.defaultWaitAllTargets.get(
+        live.info.parentSessionId,
+      );
+      if (!snapshot.wasDefaultWaitTarget)
+        currentTargets?.delete(live.info.canonicalName);
+      if (!snapshot.hadDefaultWaitTargets && currentTargets?.size === 0)
+        this.defaultWaitAllTargets.delete(live.info.parentSessionId);
+      this.persistInfo(live.info, snapshot.info.updatedAt);
       throw error;
     }
   }
@@ -1294,8 +1408,11 @@ export class AgentManager {
       return;
     }
     if (event.type === 'agent_start') {
-      live.info.status = 'running';
+      live.info.status = live.info.inputRequests?.length
+        ? 'needs_input'
+        : 'running';
       live.info.lastActivity = this.clock.now();
+      live.completionDeclared = false;
       live.candidateResponse = '';
       live.candidateError = undefined;
       this.persistInfo(live.info);
@@ -1307,8 +1424,16 @@ export class AgentManager {
       event.type === 'tool_execution_update' ||
       event.type === 'tool_execution_end'
     ) {
-      live.info.status = 'running';
+      live.info.status = live.info.inputRequests?.length
+        ? 'needs_input'
+        : 'running';
       live.info.lastActivity = this.clock.now();
+      if (
+        event.type === 'tool_execution_end' &&
+        event.toolName === SUBAGENT_DONE_TOOL_NAME &&
+        event.isError === false
+      )
+        live.completionDeclared = true;
       this.persistInfo(live.info);
       return;
     }
@@ -1353,19 +1478,40 @@ export class AgentManager {
       )
         return;
       if (live.candidateError) this.markFailed(live, live.candidateError);
-      else this.markCompleted(live);
+      else if (live.completionDeclared) this.markCompleted(live);
+      else this.markNeedsInput(live);
     }
+  }
+
+  private markNeedsInput(live: LiveAgent): void {
+    if (live.finalizedRun) return;
+    if (!live.info.inputRequests?.length) {
+      live.info.inputRequests = [
+        {
+          id: randomUUID(),
+          kind: 'conversation',
+          title: CONVERSATION_REQUEST_TITLE,
+          content: live.candidateResponse,
+          requestedAt: this.clock.now(),
+        },
+      ];
+    }
+    live.info.status = 'needs_input';
+    live.info.lastActivity = this.clock.now();
+    this.persistInfo(live.info);
   }
 
   private markCompleted(live: LiveAgent): void {
     if (live.finalizedRun) return;
     live.finalizedRun = true;
     live.info.status = 'completed';
+    live.info.inputRequests = [];
     live.info.finalResponse = live.candidateResponse;
     delete live.info.error;
     live.info.completedAt = this.clock.now();
     live.info.lastActivity = this.clock.now();
     this.persistInfo(live.info);
+    const retirement = this.retireLiveAgent(live);
     this.pushMailbox({
       id: randomUUID(),
       parentSessionId: live.info.parentSessionId,
@@ -1374,12 +1520,18 @@ export class AgentManager {
       finalResponse: live.info.finalResponse,
       createdAt: this.clock.now(),
     });
+    retirement.catch((error: unknown) => {
+      live.logger.info('shutdown', 'failed to stop completed child pi', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private markFailed(live: LiveAgent, error: string): void {
     if (live.finalizedRun) return;
     live.finalizedRun = true;
     live.info.status = 'failed';
+    live.info.inputRequests = [];
     live.info.error = error;
     delete live.info.finalResponse;
     live.info.completedAt = this.clock.now();
@@ -1398,16 +1550,27 @@ export class AgentManager {
   private removeMailboxEvents(
     parentSessionId: string,
     agentName: string,
-  ): void {
+  ): Array<RemovedMailboxEvent> {
+    const removed: Array<RemovedMailboxEvent> = [];
     for (let index = this.mailbox.length - 1; index >= 0; index--) {
       const event = this.mailbox[index];
       if (!event) continue;
       if (
         event.parentSessionId === parentSessionId &&
         event.agentName === agentName
-      )
+      ) {
+        removed.push({ index, event });
         this.mailbox.splice(index, 1);
+      }
     }
+    return removed;
+  }
+
+  private restoreMailboxEvents(events: Array<RemovedMailboxEvent>): void {
+    for (const { index, event } of events.toSorted(
+      (left, right) => left.index - right.index,
+    ))
+      this.mailbox.splice(Math.min(index, this.mailbox.length), 0, event);
   }
 
   private pushMailbox(event: MailboxEvent): void {
@@ -1622,6 +1785,34 @@ export class AgentManager {
     }
   }
 
+  async answerConversationRequest(
+    parentSessionId: string,
+    target: string,
+    requestId: string,
+    message: string,
+  ): Promise<{ delivery: 'prompt' }> {
+    if (!message.trim())
+      throw new Error('Conversation answer cannot be empty.');
+    const persistedInfo = this.getAgentInfo(target, parentSessionId);
+    let live = this.live.get(persistedInfo.id);
+    const info = live?.info ?? persistedInfo;
+    const request = info.inputRequests?.find(
+      (candidate) => candidate.id === requestId,
+    );
+    if (!request || request.kind !== 'conversation')
+      throw new Error(
+        `Conversation request not found for ${info.canonicalName}: ${requestId}`,
+      );
+    if (!live) live = await this.startLiveAgent(info);
+    await this.prompt(
+      live,
+      message,
+      persistedInfo.lastTaskMessage ?? CONVERSATION_ANSWER_ACTIVITY,
+      requestId,
+    );
+    return { delivery: 'prompt' };
+  }
+
   async sendMessage(
     parentSessionId: string,
     target: string,
@@ -1635,6 +1826,10 @@ export class AgentManager {
       if (info.status === 'starting' || info.status === 'running') {
         info.status = 'interrupted';
         this.persistInfo(info);
+      }
+      if (info.status === 'completed') {
+        await this.startLiveAgent(info, message, message);
+        return { delivery: 'prompt' };
       }
       live = await this.startLiveAgent(info);
     }
@@ -1694,7 +1889,7 @@ export class AgentManager {
       status: 'closed',
       createdAt: this.clock.now(),
     });
-    if (live) await this.terminateProcess(live);
+    if (live) await this.stopProcess(live);
     return { previous_status: previous };
   }
 
@@ -1721,6 +1916,27 @@ export class AgentManager {
       killer.once('error', () => resolve());
       killer.once('exit', () => resolve());
     });
+  }
+
+  private retireLiveAgent(live: LiveAgent): Promise<void> {
+    if (this.live.get(live.info.id) === live) this.live.delete(live.info.id);
+    const existing = this.retirements.get(live.info.id);
+    if (existing) return existing;
+    const retirement = this.stopProcess(live);
+    this.retirements.set(live.info.id, retirement);
+    retirement
+      .then(() => {
+        if (this.retirements.get(live.info.id) === retirement)
+          this.retirements.delete(live.info.id);
+        return undefined;
+      })
+      .catch(() => undefined);
+    return retirement;
+  }
+
+  private stopProcess(live: LiveAgent): Promise<void> {
+    live.termination ??= this.terminateProcess(live);
+    return live.termination;
   }
 
   private async terminateProcess(live: LiveAgent): Promise<void> {
@@ -1760,7 +1976,7 @@ export class AgentManager {
         live.info.lastActivity = this.clock.now();
         this.persistInfo(live.info);
       }
-      terminations.push(this.terminateProcess(live));
+      terminations.push(this.stopProcess(live));
     }
     await Promise.allSettled(terminations);
   }

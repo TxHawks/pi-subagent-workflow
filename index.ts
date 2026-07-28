@@ -626,7 +626,21 @@ ${cachedSkills.length ? cachedSkills.map((skill) => `- \`${skill.name}\` — ${s
     while (true) {
       const navigation = await ctx.ui.custom(
         (tui: any, theme: any, _keybindings: any, done: any) =>
-          new SubagentPeekOverlay(tui, theme, info, done),
+          new SubagentPeekOverlay(
+            tui,
+            theme,
+            info,
+            done,
+            async (requestId, message) => {
+              await manager.answerConversationRequest(
+                info.parentSessionId,
+                info.taskName,
+                requestId,
+                message,
+              );
+              info = manager.getAgentInfo(info.taskName, info.parentSessionId);
+            },
+          ),
         {
           overlay: true,
           overlayOptions: {
